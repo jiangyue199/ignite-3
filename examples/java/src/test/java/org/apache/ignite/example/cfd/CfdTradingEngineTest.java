@@ -17,6 +17,7 @@
 
 package org.apache.ignite.example.cfd;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +27,9 @@ import java.util.Map;
 import org.apache.ignite.example.cfd.CfdTradingEngine.AccountSnapshot;
 import org.apache.ignite.example.cfd.CfdTradingEngine.OpenPositionRequest;
 import org.apache.ignite.example.cfd.CfdTradingEngine.PositionSide;
+import org.apache.ignite.example.cfd.CfdTradingEngine.QuoteUpdateResult;
+import org.apache.ignite.example.cfd.CfdTradingEngine.RateBasedTradingCostModel;
+import org.apache.ignite.example.cfd.CfdTradingEngine.RiskControlSettings;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -100,5 +104,97 @@ public class CfdTradingEngineTest {
                 )));
 
         assertTrue(ex.getMessage().contains("Insufficient free margin"));
+    }
+
+    @Test
+    public void shouldApplyCommissionsSpreadAndOvernightFunding() {
+        InMemoryTradingStateRepository repository = new InMemoryTradingStateRepository();
+        CfdTradingEngine engine = new CfdTradingEngine(
+                new RateBasedTradingCostModel(
+                        new BigDecimal("0.01"),
+                        new BigDecimal("0.02"),
+                        new BigDecimal("0.005"),
+                        new BigDecimal("5")
+                ),
+                new RiskControlSettings(new BigDecimal("0.2")),
+                repository
+        );
+
+        engine.createUser("fees", new BigDecimal("1000"));
+        String posId = engine.openPosition(new OpenPositionRequest(
+                "fees",
+                "BTCUSD",
+                PositionSide.LONG,
+                new BigDecimal("1"),
+                new BigDecimal("100"),
+                new BigDecimal("0.1")
+        ));
+
+        // open commission: 1% of 100 = 1
+        assertEquals(0, engine.accountOf("fees").cashBalance().compareTo(new BigDecimal("999.00")));
+
+        // spread for long subtracts 5 from mark price: mark becomes 120 - 5 = 115 => pnl 15
+        engine.onQuote("BTCUSD", new BigDecimal("120"));
+        assertEquals(0, engine.accountOf("fees").unrealizedPnl().compareTo(new BigDecimal("15")));
+
+        Map<String, BigDecimal> funding = engine.applyOvernightFinancing();
+        // overnight: 0.5% of 100 = 0.5
+        assertEquals(0, funding.get("fees").compareTo(new BigDecimal("0.500")));
+        assertEquals(0, engine.accountOf("fees").cashBalance().compareTo(new BigDecimal("998.500")));
+
+        engine.closePosition(posId, new BigDecimal("130"));
+        // close commission: 2% of 100 = 2; realized pnl = 30.
+        assertEquals(0, engine.accountOf("fees").cashBalance().compareTo(new BigDecimal("1026.500")));
+        assertEquals(0, repository.positionCount());
+    }
+
+    @Test
+    public void shouldAutoLiquidateWhenMarginLevelFallsTooLow() {
+        CfdTradingEngine engine = new CfdTradingEngine(
+                RateBasedTradingCostModel.zero(),
+                new RiskControlSettings(new BigDecimal("0.5")),
+                new InMemoryTradingStateRepository()
+        );
+        engine.createUser("risk", new BigDecimal("1000"));
+
+        engine.openPosition(new OpenPositionRequest(
+                "risk",
+                "BTCUSD",
+                PositionSide.LONG,
+                new BigDecimal("1"),
+                new BigDecimal("1000"),
+                new BigDecimal("0.5")
+        ));
+
+        QuoteUpdateResult result = engine.onQuoteWithEvents("BTCUSD", new BigDecimal("200"));
+        assertEquals(1, result.liquidationEvents().size());
+        assertEquals(0, engine.positionsOf("risk").size());
+        assertEquals(0, engine.accountOf("risk").usedMargin().compareTo(BigDecimal.ZERO));
+    }
+
+    @Test
+    public void shouldParseWebSocketQuoteAndPushIntoEngine() {
+        CfdTradingEngine engine = new CfdTradingEngine();
+        engine.createUser("ws", new BigDecimal("1000"));
+        engine.openPosition(new OpenPositionRequest(
+                "ws",
+                "BTCUSD",
+                PositionSide.LONG,
+                new BigDecimal("1"),
+                new BigDecimal("100"),
+                new BigDecimal("0.1")
+        ));
+
+        WebSocketQuoteSubscriber subscriber = new WebSocketQuoteSubscriber(engine, new ObjectMapper());
+        QuoteUpdateResult result = subscriber.onMessage("{\"symbol\":\"BTCUSD\",\"price\":130}");
+
+        assertEquals(0, result.updatedAccounts().get("ws").unrealizedPnl().compareTo(new BigDecimal("30")));
+    }
+
+    @Test
+    public void shouldRejectBlankWebSocketPayload() {
+        WebSocketQuoteSubscriber subscriber = new WebSocketQuoteSubscriber(new CfdTradingEngine(), new ObjectMapper());
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> subscriber.onMessage(" "));
+        assertTrue(ex.getMessage().contains("textMessage"));
     }
 }

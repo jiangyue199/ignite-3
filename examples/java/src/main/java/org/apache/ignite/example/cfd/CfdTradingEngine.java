@@ -19,6 +19,7 @@ package org.apache.ignite.example.cfd;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -27,24 +28,51 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * In-memory CFD trading engine that stores positions and user funds,
- * then revalues account equity according to market price updates.
+ * In-memory CFD trading engine that stores positions and user funds, then revalues account equity according to market price updates.
  */
 public class CfdTradingEngine {
     private static final int MARGIN_LEVEL_SCALE = 8;
 
     private static final BigDecimal ONE = BigDecimal.ONE;
 
+    private static final BigDecimal ZERO = BigDecimal.ZERO;
+
     private final ConcurrentMap<String, UserAccountState> userAccounts = new ConcurrentHashMap<>();
 
     private final ConcurrentMap<String, PositionState> openPositions = new ConcurrentHashMap<>();
 
     private final AtomicLong positionSequence = new AtomicLong();
+
+    private final TradingCostModel tradingCostModel;
+
+    private final RiskControlSettings riskControlSettings;
+
+    private final TradingStateRepository repository;
+
+    /**
+     * Creates engine with zero-fee model and no-op persistence.
+     */
+    public CfdTradingEngine() {
+        this(TradingCostModel.noCost(), RiskControlSettings.defaultSettings(), NoopTradingStateRepository.INSTANCE);
+    }
+
+    /**
+     * Creates engine with configurable cost and risk model.
+     */
+    public CfdTradingEngine(
+            TradingCostModel tradingCostModel,
+            RiskControlSettings riskControlSettings,
+            TradingStateRepository repository
+    ) {
+        this.tradingCostModel = Objects.requireNonNull(tradingCostModel, "tradingCostModel");
+        this.riskControlSettings = Objects.requireNonNull(riskControlSettings, "riskControlSettings");
+        this.repository = Objects.requireNonNull(repository, "repository");
+    }
 
     /**
      * Registers user and stores the initial funds in memory.
@@ -60,6 +88,8 @@ public class CfdTradingEngine {
         if (previous != null) {
             throw new IllegalStateException("User already exists: " + userId);
         }
+
+        repository.saveAccount(accountOf(userId));
     }
 
     /**
@@ -84,18 +114,25 @@ public class CfdTradingEngine {
         }
 
         PositionState newPosition = PositionState.from(request, positionSequence.incrementAndGet());
+        BigDecimal openCommission = tradingCostModel.openCommission(newPosition.notional());
         AccountSnapshot accountSnapshot = accountOf(request.userId());
 
-        if (accountSnapshot.freeMargin().compareTo(newPosition.requiredMargin()) < 0) {
+        BigDecimal requiredFreeMargin = newPosition.requiredMargin().add(openCommission);
+        if (accountSnapshot.freeMargin().compareTo(requiredFreeMargin) < 0) {
             throw new IllegalStateException(
                     "Insufficient free margin. Free="
                             + accountSnapshot.freeMargin()
                             + ", required="
-                            + newPosition.requiredMargin()
+                            + requiredFreeMargin
             );
         }
 
+        userAccount.cashBalance = userAccount.cashBalance.subtract(openCommission);
+
         openPositions.put(newPosition.positionId, newPosition);
+
+        repository.savePosition(newPosition.toSnapshot());
+        repository.saveAccount(accountOf(request.userId()));
 
         return newPosition.positionId;
     }
@@ -108,15 +145,33 @@ public class CfdTradingEngine {
      * @return Updated snapshots of users that have open positions for this symbol.
      */
     public synchronized Map<String, AccountSnapshot> onQuote(String symbol, BigDecimal marketPrice) {
+        return onQuoteWithEvents(symbol, marketPrice).updatedAccounts();
+    }
+
+    /**
+     * Applies latest quote and additionally emits liquidation events when margin level falls below threshold.
+     *
+     * @param symbol Trading symbol.
+     * @param marketPrice Latest market price.
+     * @return Update result with account snapshots and liquidation events.
+     */
+    public synchronized QuoteUpdateResult onQuoteWithEvents(String symbol, BigDecimal marketPrice) {
         requireText(symbol, "symbol");
         requirePositive(marketPrice, "marketPrice");
 
         Set<String> affectedUsers = new HashSet<>();
         for (PositionState positionState : openPositions.values()) {
             if (positionState.symbol.equals(symbol)) {
-                positionState.markPrice = marketPrice;
+                positionState.markPrice = applySpread(positionState.side, marketPrice);
+                repository.savePosition(positionState.toSnapshot());
                 affectedUsers.add(positionState.userId);
             }
+        }
+
+        List<LiquidationEvent> liquidationEvents = new ArrayList<>();
+        for (String userId : affectedUsers) {
+            liquidationEvents.addAll(liquidateUserPositionsIfNeeded(userId));
+            repository.saveAccount(accountOf(userId));
         }
 
         Map<String, AccountSnapshot> snapshots = new HashMap<>();
@@ -124,7 +179,7 @@ public class CfdTradingEngine {
             snapshots.put(userId, accountOf(userId));
         }
 
-        return snapshots;
+        return new QuoteUpdateResult(snapshots, liquidationEvents);
     }
 
     /**
@@ -134,20 +189,33 @@ public class CfdTradingEngine {
      * @param closePrice Trade close price.
      */
     public synchronized void closePosition(String positionId, BigDecimal closePrice) {
-        requireText(positionId, "positionId");
-        requirePositive(closePrice, "closePrice");
+        closePosition(positionId, closePrice, false);
+    }
 
-        PositionState removedPosition = openPositions.remove(positionId);
-        if (removedPosition == null) {
-            throw new IllegalArgumentException("Unknown position: " + positionId);
+    /**
+     * Applies overnight financing fees to all open positions.
+     *
+     * @return Charged financing amount by user.
+     */
+    public synchronized Map<String, BigDecimal> applyOvernightFinancing() {
+        Map<String, BigDecimal> chargedByUser = new HashMap<>();
+        for (PositionState positionState : openPositions.values()) {
+            UserAccountState accountState = userAccounts.get(positionState.userId);
+            if (accountState == null) {
+                continue;
+            }
+
+            BigDecimal funding = tradingCostModel.overnightFunding(positionState.notional());
+            if (funding.signum() == 0) {
+                continue;
+            }
+
+            accountState.cashBalance = accountState.cashBalance.subtract(funding);
+            chargedByUser.put(positionState.userId, chargedByUser.getOrDefault(positionState.userId, ZERO).add(funding));
+            repository.saveAccount(accountOf(positionState.userId));
         }
 
-        UserAccountState account = userAccounts.get(removedPosition.userId);
-        if (account == null) {
-            throw new IllegalStateException("User not found for position: " + removedPosition.userId);
-        }
-
-        account.cashBalance = account.cashBalance.add(removedPosition.unrealizedPnl(closePrice));
+        return chargedByUser;
     }
 
     /**
@@ -164,8 +232,8 @@ public class CfdTradingEngine {
             throw new IllegalArgumentException("Unknown user: " + userId);
         }
 
-        BigDecimal unrealizedPnl = BigDecimal.ZERO;
-        BigDecimal usedMargin = BigDecimal.ZERO;
+        BigDecimal unrealizedPnl = ZERO;
+        BigDecimal usedMargin = ZERO;
 
         for (PositionState positionState : openPositions.values()) {
             if (positionState.userId.equals(userId)) {
@@ -177,7 +245,7 @@ public class CfdTradingEngine {
         BigDecimal equity = accountState.cashBalance.add(unrealizedPnl);
         BigDecimal freeMargin = equity.subtract(usedMargin);
         BigDecimal marginLevel = usedMargin.signum() == 0
-                ? BigDecimal.ZERO
+                ? ZERO
                 : equity.divide(usedMargin, MARGIN_LEVEL_SCALE, RoundingMode.HALF_UP);
 
         return new AccountSnapshot(userId, accountState.cashBalance, unrealizedPnl, equity, usedMargin, freeMargin, marginLevel);
@@ -201,6 +269,83 @@ public class CfdTradingEngine {
 
         snapshots.sort(Comparator.comparingLong(PositionSnapshot::openedSequence));
         return snapshots;
+    }
+
+    private List<LiquidationEvent> liquidateUserPositionsIfNeeded(String userId) {
+        AccountSnapshot accountSnapshot = accountOf(userId);
+        if (!riskControlSettings.shouldLiquidate(accountSnapshot.marginLevel(), accountSnapshot.usedMargin())) {
+            return List.of();
+        }
+
+        List<PositionState> userPositions = new ArrayList<>();
+        for (PositionState positionState : openPositions.values()) {
+            if (positionState.userId.equals(userId)) {
+                userPositions.add(positionState);
+            }
+        }
+        userPositions.sort(Comparator.comparingLong(PositionState::openedSequence).reversed());
+
+        List<LiquidationEvent> liquidationEvents = new ArrayList<>();
+        for (PositionState state : userPositions) {
+            LiquidationEvent event = closePosition(state.positionId, state.markPrice, true);
+            liquidationEvents.add(event);
+
+            AccountSnapshot refreshed = accountOf(userId);
+            if (!riskControlSettings.shouldLiquidate(refreshed.marginLevel(), refreshed.usedMargin())) {
+                break;
+            }
+        }
+
+        return liquidationEvents;
+    }
+
+    private LiquidationEvent closePosition(String positionId, BigDecimal closePrice, boolean forced) {
+        requireText(positionId, "positionId");
+        requirePositive(closePrice, "closePrice");
+
+        PositionState removedPosition = openPositions.remove(positionId);
+        if (removedPosition == null) {
+            throw new IllegalArgumentException("Unknown position: " + positionId);
+        }
+
+        UserAccountState account = userAccounts.get(removedPosition.userId);
+        if (account == null) {
+            throw new IllegalStateException("User not found for position: " + removedPosition.userId);
+        }
+
+        BigDecimal realizedPnl = removedPosition.unrealizedPnl(closePrice);
+        BigDecimal closeCommission = tradingCostModel.closeCommission(removedPosition.notional());
+        account.cashBalance = account.cashBalance.add(realizedPnl).subtract(closeCommission);
+
+        repository.deletePosition(positionId);
+        repository.saveAccount(accountOf(removedPosition.userId));
+
+        if (!forced) {
+            return null;
+        }
+
+        return new LiquidationEvent(
+                removedPosition.positionId,
+                removedPosition.userId,
+                removedPosition.symbol,
+                closePrice,
+                realizedPnl,
+                closeCommission,
+                Instant.now()
+        );
+    }
+
+    private BigDecimal applySpread(PositionSide side, BigDecimal marketPrice) {
+        BigDecimal spread = tradingCostModel.spread();
+        if (spread.signum() == 0) {
+            return marketPrice;
+        }
+
+        if (side == PositionSide.LONG) {
+            return marketPrice.subtract(spread);
+        }
+
+        return marketPrice.add(spread);
     }
 
     /**
@@ -425,6 +570,236 @@ public class CfdTradingEngine {
         }
     }
 
+    /**
+     * Quote update response with updated accounts and liquidation actions.
+     */
+    public static final class QuoteUpdateResult {
+        private final Map<String, AccountSnapshot> updatedAccounts;
+        private final List<LiquidationEvent> liquidationEvents;
+
+        public QuoteUpdateResult(Map<String, AccountSnapshot> updatedAccounts, List<LiquidationEvent> liquidationEvents) {
+            this.updatedAccounts = Map.copyOf(updatedAccounts);
+            this.liquidationEvents = List.copyOf(liquidationEvents);
+        }
+
+        public Map<String, AccountSnapshot> updatedAccounts() {
+            return updatedAccounts;
+        }
+
+        public List<LiquidationEvent> liquidationEvents() {
+            return liquidationEvents;
+        }
+    }
+
+    /**
+     * Represents a forced liquidation record.
+     */
+    public static final class LiquidationEvent {
+        private final String positionId;
+        private final String userId;
+        private final String symbol;
+        private final BigDecimal closePrice;
+        private final BigDecimal realizedPnl;
+        private final BigDecimal closeCommission;
+        private final Instant happenedAt;
+
+        private LiquidationEvent(
+                String positionId,
+                String userId,
+                String symbol,
+                BigDecimal closePrice,
+                BigDecimal realizedPnl,
+                BigDecimal closeCommission,
+                Instant happenedAt
+        ) {
+            this.positionId = positionId;
+            this.userId = userId;
+            this.symbol = symbol;
+            this.closePrice = closePrice;
+            this.realizedPnl = realizedPnl;
+            this.closeCommission = closeCommission;
+            this.happenedAt = happenedAt;
+        }
+
+        public String positionId() {
+            return positionId;
+        }
+
+        public String userId() {
+            return userId;
+        }
+
+        public String symbol() {
+            return symbol;
+        }
+
+        public BigDecimal closePrice() {
+            return closePrice;
+        }
+
+        public BigDecimal realizedPnl() {
+            return realizedPnl;
+        }
+
+        public BigDecimal closeCommission() {
+            return closeCommission;
+        }
+
+        public Instant happenedAt() {
+            return happenedAt;
+        }
+    }
+
+    /**
+     * Cost model abstraction covering commissions, spread and overnight funding.
+     */
+    public interface TradingCostModel {
+        /**
+         * Commission charged at open.
+         */
+        BigDecimal openCommission(BigDecimal positionNotional);
+
+        /**
+         * Commission charged at close.
+         */
+        BigDecimal closeCommission(BigDecimal positionNotional);
+
+        /**
+         * Overnight financing charged periodically.
+         */
+        BigDecimal overnightFunding(BigDecimal positionNotional);
+
+        /**
+         * Price spread applied during mark-to-market.
+         */
+        BigDecimal spread();
+
+        /**
+         * Returns a zero-fee model.
+         */
+        static TradingCostModel noCost() {
+            return RateBasedTradingCostModel.zero();
+        }
+    }
+
+    /**
+     * Simple rate-based implementation of trading cost model.
+     */
+    public static final class RateBasedTradingCostModel implements TradingCostModel {
+        private final BigDecimal openCommissionRate;
+        private final BigDecimal closeCommissionRate;
+        private final BigDecimal overnightFundingRate;
+        private final BigDecimal spread;
+
+        public RateBasedTradingCostModel(
+                BigDecimal openCommissionRate,
+                BigDecimal closeCommissionRate,
+                BigDecimal overnightFundingRate,
+                BigDecimal spread
+        ) {
+            requirePositiveOrZero(openCommissionRate, "openCommissionRate");
+            requirePositiveOrZero(closeCommissionRate, "closeCommissionRate");
+            requirePositiveOrZero(overnightFundingRate, "overnightFundingRate");
+            requirePositiveOrZero(spread, "spread");
+
+            this.openCommissionRate = openCommissionRate;
+            this.closeCommissionRate = closeCommissionRate;
+            this.overnightFundingRate = overnightFundingRate;
+            this.spread = spread;
+        }
+
+        public static RateBasedTradingCostModel zero() {
+            return new RateBasedTradingCostModel(ZERO, ZERO, ZERO, ZERO);
+        }
+
+        @Override
+        public BigDecimal openCommission(BigDecimal positionNotional) {
+            return positionNotional.multiply(openCommissionRate);
+        }
+
+        @Override
+        public BigDecimal closeCommission(BigDecimal positionNotional) {
+            return positionNotional.multiply(closeCommissionRate);
+        }
+
+        @Override
+        public BigDecimal overnightFunding(BigDecimal positionNotional) {
+            return positionNotional.multiply(overnightFundingRate);
+        }
+
+        @Override
+        public BigDecimal spread() {
+            return spread;
+        }
+    }
+
+    /**
+     * Risk settings for liquidation control.
+     */
+    public static final class RiskControlSettings {
+        private final BigDecimal liquidationMarginLevel;
+
+        public RiskControlSettings(BigDecimal liquidationMarginLevel) {
+            requirePositive(liquidationMarginLevel, "liquidationMarginLevel");
+            this.liquidationMarginLevel = liquidationMarginLevel;
+        }
+
+        public static RiskControlSettings defaultSettings() {
+            return new RiskControlSettings(new BigDecimal("0.50"));
+        }
+
+        public BigDecimal liquidationMarginLevel() {
+            return liquidationMarginLevel;
+        }
+
+        boolean shouldLiquidate(BigDecimal marginLevel, BigDecimal usedMargin) {
+            if (usedMargin.signum() == 0) {
+                return false;
+            }
+
+            return marginLevel.compareTo(liquidationMarginLevel) < 0;
+        }
+    }
+
+    /**
+     * Persistence abstraction for account and position snapshots.
+     */
+    public interface TradingStateRepository {
+        /**
+         * Saves account snapshot.
+         */
+        void saveAccount(AccountSnapshot accountSnapshot);
+
+        /**
+         * Saves position snapshot.
+         */
+        void savePosition(PositionSnapshot positionSnapshot);
+
+        /**
+         * Deletes position by id.
+         */
+        void deletePosition(String positionId);
+    }
+
+    private enum NoopTradingStateRepository implements TradingStateRepository {
+        INSTANCE;
+
+        @Override
+        public void saveAccount(AccountSnapshot accountSnapshot) {
+            // No-op.
+        }
+
+        @Override
+        public void savePosition(PositionSnapshot positionSnapshot) {
+            // No-op.
+        }
+
+        @Override
+        public void deletePosition(String positionId) {
+            // No-op.
+        }
+    }
+
     private static void requireText(String value, String fieldName) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(fieldName + " must not be blank");
@@ -432,13 +807,13 @@ public class CfdTradingEngine {
     }
 
     private static void requirePositive(BigDecimal value, String fieldName) {
-        if (value == null || value.compareTo(BigDecimal.ZERO) <= 0) {
+        if (value == null || value.compareTo(ZERO) <= 0) {
             throw new IllegalArgumentException(fieldName + " must be positive");
         }
     }
 
     private static void requirePositiveOrZero(BigDecimal value, String fieldName) {
-        if (value == null || value.compareTo(BigDecimal.ZERO) < 0) {
+        if (value == null || value.compareTo(ZERO) < 0) {
             throw new IllegalArgumentException(fieldName + " must be positive or zero");
         }
     }
@@ -509,6 +884,14 @@ public class CfdTradingEngine {
 
         private BigDecimal requiredMargin() {
             return entryPrice.multiply(quantity).multiply(marginRate);
+        }
+
+        private BigDecimal notional() {
+            return entryPrice.multiply(quantity);
+        }
+
+        private long openedSequence() {
+            return openedSequence;
         }
 
         private PositionSnapshot toSnapshot() {
