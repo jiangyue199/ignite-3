@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -225,45 +224,205 @@ public class CfdTradingEngine {
     /**
      * Input model for opening a position.
      */
-    public record OpenPositionRequest(
-            String userId,
-            String symbol,
-            PositionSide side,
-            BigDecimal quantity,
-            BigDecimal entryPrice,
-            BigDecimal marginRate
-    ) {
+    public static final class OpenPositionRequest {
+        private final String userId;
+        private final String symbol;
+        private final PositionSide side;
+        private final BigDecimal quantity;
+        private final BigDecimal entryPrice;
+        private final BigDecimal marginRate;
+
+        public OpenPositionRequest(
+                String userId,
+                String symbol,
+                PositionSide side,
+                BigDecimal quantity,
+                BigDecimal entryPrice,
+                BigDecimal marginRate
+        ) {
+            this.userId = userId;
+            this.symbol = symbol;
+            this.side = side;
+            this.quantity = quantity;
+            this.entryPrice = entryPrice;
+            this.marginRate = marginRate;
+        }
+
+        public String userId() {
+            return userId;
+        }
+
+        public String symbol() {
+            return symbol;
+        }
+
+        public PositionSide side() {
+            return side;
+        }
+
+        public BigDecimal quantity() {
+            return quantity;
+        }
+
+        public BigDecimal entryPrice() {
+            return entryPrice;
+        }
+
+        public BigDecimal marginRate() {
+            return marginRate;
+        }
     }
 
     /**
      * View model of position state.
      */
-    public record PositionSnapshot(
-            String positionId,
-            String userId,
-            String symbol,
-            PositionSide side,
-            BigDecimal quantity,
-            BigDecimal entryPrice,
-            BigDecimal markPrice,
-            BigDecimal unrealizedPnl,
-            BigDecimal requiredMargin,
-            long openedSequence
-    ) {
+    public static final class PositionSnapshot {
+        private final String positionId;
+        private final String userId;
+        private final String symbol;
+        private final PositionSide side;
+        private final BigDecimal quantity;
+        private final BigDecimal entryPrice;
+        private final BigDecimal markPrice;
+        private final BigDecimal unrealizedPnl;
+        private final BigDecimal requiredMargin;
+        private final long openedSequence;
+
+        private PositionSnapshot(
+                String positionId,
+                String userId,
+                String symbol,
+                PositionSide side,
+                BigDecimal quantity,
+                BigDecimal entryPrice,
+                BigDecimal markPrice,
+                BigDecimal unrealizedPnl,
+                BigDecimal requiredMargin,
+                long openedSequence
+        ) {
+            this.positionId = positionId;
+            this.userId = userId;
+            this.symbol = symbol;
+            this.side = side;
+            this.quantity = quantity;
+            this.entryPrice = entryPrice;
+            this.markPrice = markPrice;
+            this.unrealizedPnl = unrealizedPnl;
+            this.requiredMargin = requiredMargin;
+            this.openedSequence = openedSequence;
+        }
+
+        public String positionId() {
+            return positionId;
+        }
+
+        public String userId() {
+            return userId;
+        }
+
+        public String symbol() {
+            return symbol;
+        }
+
+        public PositionSide side() {
+            return side;
+        }
+
+        public BigDecimal quantity() {
+            return quantity;
+        }
+
+        public BigDecimal entryPrice() {
+            return entryPrice;
+        }
+
+        public BigDecimal markPrice() {
+            return markPrice;
+        }
+
+        public BigDecimal unrealizedPnl() {
+            return unrealizedPnl;
+        }
+
+        public BigDecimal requiredMargin() {
+            return requiredMargin;
+        }
+
+        public long openedSequence() {
+            return openedSequence;
+        }
     }
 
     /**
      * View model of account funds.
      */
-    public record AccountSnapshot(
-            String userId,
-            BigDecimal cashBalance,
-            BigDecimal unrealizedPnl,
-            BigDecimal equity,
-            BigDecimal usedMargin,
-            BigDecimal freeMargin,
-            BigDecimal marginLevel
-    ) {
+    public static final class AccountSnapshot {
+        private final String userId;
+        private final BigDecimal cashBalance;
+        private final BigDecimal unrealizedPnl;
+        private final BigDecimal equity;
+        private final BigDecimal usedMargin;
+        private final BigDecimal freeMargin;
+        private final BigDecimal marginLevel;
+
+        private AccountSnapshot(
+                String userId,
+                BigDecimal cashBalance,
+                BigDecimal unrealizedPnl,
+                BigDecimal equity,
+                BigDecimal usedMargin,
+                BigDecimal freeMargin,
+                BigDecimal marginLevel
+        ) {
+            this.userId = userId;
+            this.cashBalance = cashBalance;
+            this.unrealizedPnl = unrealizedPnl;
+            this.equity = equity;
+            this.usedMargin = usedMargin;
+            this.freeMargin = freeMargin;
+            this.marginLevel = marginLevel;
+        }
+
+        public String userId() {
+            return userId;
+        }
+
+        public BigDecimal cashBalance() {
+            return cashBalance;
+        }
+
+        public BigDecimal unrealizedPnl() {
+            return unrealizedPnl;
+        }
+
+        public BigDecimal equity() {
+            return equity;
+        }
+
+        public BigDecimal usedMargin() {
+            return usedMargin;
+        }
+
+        public BigDecimal freeMargin() {
+            return freeMargin;
+        }
+
+        public BigDecimal marginLevel() {
+            return marginLevel;
+        }
+
+        @Override
+        public String toString() {
+            return "AccountSnapshot{"
+                    + "userId='" + userId + '\''
+                    + ", cashBalance=" + cashBalance
+                    + ", unrealizedPnl=" + unrealizedPnl
+                    + ", equity=" + equity
+                    + ", usedMargin=" + usedMargin
+                    + ", freeMargin=" + freeMargin
+                    + ", marginLevel=" + marginLevel
+                    + '}';
+        }
     }
 
     private static void requireText(String value, String fieldName) {
@@ -332,7 +491,7 @@ public class CfdTradingEngine {
 
         private static PositionState from(OpenPositionRequest request, long openedSequence) {
             return new PositionState(
-                    UUID.randomUUID().toString(),
+                    "pos-" + openedSequence,
                     request.userId(),
                     request.symbol(),
                     request.side(),
