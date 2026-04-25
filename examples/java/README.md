@@ -46,6 +46,9 @@ the `IgniteCompute#execute(JobTarget, JobDescriptor, Object)` API with different
 with a custom result marshaller.
 * `ComputeWithResultExample` - demonstrates the usage of the `IgniteCompute#execute(JobTarget, JobDescriptor, Object)`}` API 
 with a result return.
+* `CfdTradingEngineExample` - demonstrates an in-memory CFD trading module with position storage, fee model
+(commission/spread/overnight), margin-level liquidation checks, pluggable persistence repository, and websocket
+quote ingestion that revalues user equity on market updates.
 
 ## Running examples with an Ignite node within a Docker container
 
